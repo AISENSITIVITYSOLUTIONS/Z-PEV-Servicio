@@ -50,7 +50,8 @@ const HEADERS = [
   'Método de pago', 'Aplazo cartId', 'Aplazo loanId', 'Aplazo link', 'Aplazo monto', 'Aplazo estado',
   'Aplazo actualizado', 'Aplazo reembolsado', 'Aplazo generado por',
   'Plan de pago', 'Abonos (MXN)', 'Liberada por', 'Liberada el', 'Comprobante de entrega',
-  'Foto principal', 'Fotos (carpeta)', 'N.º de fotos', 'Requiere factura', 'IVA (MXN)'
+  'Foto principal', 'Fotos (carpeta)', 'N.º de fotos', 'Requiere factura', 'IVA (MXN)',
+  'Costo final (MXN)'
 ];
 const DELETED_SHEET = 'Órdenes eliminadas';
 // Folio actual ZPEV-26-0001; se siguen aceptando los anteriores ZE-0001 y ZE-AAAAMMDD-0001.
@@ -61,13 +62,16 @@ const PAYMENT_HEADERS = ['Folio', 'Fecha', 'Tipo', 'Monto (MXN)', 'Método', 'No
 const PAYMENT_METHODS = ['Efectivo', 'Tarjeta', 'Transferencia', 'Aplazo', 'Mercado Pago', 'Otro'];
 const PLANS = ['Anticipo y liquidación', 'Varios pagos'];
 // El «Costo presupuesto» es solo informativo (cotización aproximada) y no entra en ninguna suma.
-// Total a pagar = Anticipo + IVA (16 % solo si el cliente requiere factura). Saldo = Total − pagos registrados.
+// Total a pagar = Costo final (cuando ya se capturó al revisar la unidad) o, mientras no exista, el Anticipo;
+// más IVA 16 % solo si el cliente requiere factura. Saldo = Total − pagos registrados.
 const IVA_RATE = 0.16;
 const r2_ = function (n) { return Math.round(n * 100) / 100; };
-function totals_(anticipo, factura) {
+function totals_(anticipo, factura, costoFinal) {
   const a = r2_(Math.max(num_(anticipo), 0));
-  const iva = factura ? r2_(a * IVA_RATE) : 0;
-  return { anticipo: a, iva: iva, total: r2_(a + iva) };
+  const cf = r2_(Math.max(num_(costoFinal), 0));
+  const base = cf > 0 ? cf : a;
+  const iva = factura ? r2_(base * IVA_RATE) : 0;
+  return { anticipo: a, costoFinal: cf, iva: iva, total: r2_(base + iva) };
 }
 const APLAZO_FIELDS = {
   cartId: 'Aplazo cartId', loanId: 'Aplazo loanId', url: 'Aplazo link', monto: 'Aplazo monto',
@@ -176,8 +180,9 @@ function doPost(e) {
     set('Encendido', data.encendido === 'Sí' ? 'Sí' : 'No');
     set('Costo presupuesto (MXN)', num_(data.presupuesto));
     const factura = data.factura === 'Sí';
-    const t = totals_(data.anticipo, factura);
+    const t = totals_(data.anticipo, factura, data.costoFinal);
     set('Anticipo (MXN)', t.anticipo);
+    set('Costo final (MXN)', t.costoFinal || '');
     set('Requiere factura', factura ? 'Sí' : 'No');
     set('IVA (MXN)', t.iva);
     set('Total (MXN)', t.total);
@@ -229,6 +234,7 @@ function listOrders_(sheet, limit) {
       marca: r[COL['Marca y modelo']],
       presupuesto: num_(r[COL['Costo presupuesto (MXN)']]),
       anticipo: num_(r[COL['Anticipo (MXN)']]),
+      costoFinal: num_(r[COL['Costo final (MXN)']]),
       factura: r[COL['Requiere factura']] || '',
       iva: num_(r[COL['IVA (MXN)']]),
       total: num_(r[COL['Total (MXN)']]),
@@ -438,7 +444,8 @@ function completeOrder_(sheet, data, email) {
     }
     return Object.assign({ ok: true, estatus: 'Completada', comprobanteUrl: url, receiptUrl: receiptUrl_(o.folio), reenvio: true }, deliveryInfo_(sheet, r));
   }
-  const saldo = Math.max(Math.round((o.total - o.anticipo - o.abonos) * 100) / 100, 0);
+  // Saldo = total − pagos registrados (el anticipo cobrado ya está dentro de los abonos).
+  const saldo = Math.max(r2_(o.total - o.abonos), 0);
   if (saldo > 0) return { ok: false, error: 'No se puede entregar: falta pagar ' + saldo.toFixed(2) + ' MXN.' };
   sheet.getRange(r, COL['Estatus'] + 1).setValue('Completada');
   sheet.getRange(r, COL['Liberada por'] + 1).setValue(email);
@@ -879,6 +886,7 @@ function getSheet_(sheetId) {
     sheet.getRange(2, COL['Aplazo reembolsado'] + 1, sheet.getMaxRows() - 1, 1).setNumberFormat('$#,##0.00');
     sheet.getRange(2, COL['Abonos (MXN)'] + 1, sheet.getMaxRows() - 1, 1).setNumberFormat('$#,##0.00');
     sheet.getRange(2, COL['IVA (MXN)'] + 1, sheet.getMaxRows() - 1, 1).setNumberFormat('$#,##0.00');
+    sheet.getRange(2, COL['Costo final (MXN)'] + 1, sheet.getMaxRows() - 1, 1).setNumberFormat('$#,##0.00');
     sheet.getRange(2, COL['Liberada el'] + 1, sheet.getMaxRows() - 1, 1).setNumberFormat('dd/mm/yyyy hh:mm');
     const rule = SpreadsheetApp.newDataValidation().requireValueInList(STATUS_OPTIONS, true).setAllowInvalid(false).build();
     sheet.getRange(2, COL['Estatus'] + 1, sheet.getMaxRows() - 1, 1).setDataValidation(rule);
@@ -1001,6 +1009,7 @@ function orderDetail_(sheet, data) {
       factura: g('Requiere factura') || 'No',
       iva: num_(g('IVA (MXN)')),
       anticipo: num_(g('Anticipo (MXN)')),
+      costoFinal: num_(g('Costo final (MXN)')),
       total: num_(g('Total (MXN)')),
       saldo: num_(g('Saldo pendiente (MXN)')),
       estatus: g('Estatus'),
@@ -1020,7 +1029,8 @@ const EDITABLE = [
   ['serie', 'N° de serie', 80], ['encendido', 'Encendido', 3], ['servicio', 'Descripción del servicio', 2000],
   ['caracteristicas', 'Características generales', 2000], ['llaves', 'Llaves o NFC', 120],
   ['cargador', 'Cargador', 120], ['otros', 'Otros accesorios', 200],
-  ['presupuesto', 'Costo presupuesto (MXN)'], ['anticipo', 'Anticipo (MXN)'], ['factura', 'Requiere factura']
+  ['presupuesto', 'Costo presupuesto (MXN)'], ['anticipo', 'Anticipo (MXN)'], ['costoFinal', 'Costo final (MXN)'],
+  ['factura', 'Requiere factura']
 ];
 const CHANGES_SHEET = 'Cambios';
 
@@ -1049,7 +1059,7 @@ function updateOrder_(sheet, data, email) {
   EDITABLE.forEach(function (f) {
     if (!(f[0] in c)) return;
     let val = c[f[0]];
-    if (f[0] === 'presupuesto' || f[0] === 'anticipo') val = r2_(Math.max(num_(val), 0));
+    if (f[0] === 'presupuesto' || f[0] === 'anticipo' || f[0] === 'costoFinal') val = r2_(Math.max(num_(val), 0));
     else if (f[0] === 'telefono') val = String(val || '').replace(/\D/g, '');
     else if (f[0] === 'encendido' || f[0] === 'factura') val = val === 'Sí' ? 'Sí' : 'No';
     else val = clip_(String(val == null ? '' : val).trim(), f[2]);
@@ -1072,18 +1082,25 @@ function updateOrder_(sheet, data, email) {
   });
   if (!log.length) return { ok: true, folio: data.folio, changed: 0 };
 
-  // Cobro: total = anticipo + IVA (si requiere factura); saldo = total − pagos registrados.
-  const t = totals_(v[COL['Anticipo (MXN)']], v[COL['Requiere factura']] === 'Sí');
+  // Cobro: total = costo final (o anticipo si aún no hay costo final) + IVA si requiere factura;
+  // saldo = total − pagos registrados.
+  const t = totals_(v[COL['Anticipo (MXN)']], v[COL['Requiere factura']] === 'Sí', v[COL['Costo final (MXN)']]);
+  if (t.costoFinal > 0 && t.costoFinal < t.anticipo) {
+    return { ok: false, error: 'El costo final no puede ser menor que el anticipo (' + t.anticipo.toFixed(2) + ' MXN).' };
+  }
+  const abonos = num_(v[COL['Abonos (MXN)']]);
   v[COL['IVA (MXN)']] = t.iva;
   v[COL['Total (MXN)']] = t.total;
-  v[COL['Saldo pendiente (MXN)']] = Math.max(r2_(t.total - num_(v[COL['Abonos (MXN)']])), 0);
+  v[COL['Saldo pendiente (MXN)']] = Math.max(r2_(t.total - abonos), 0);
   if (t.anticipo > 0 && !v[COL['Pago anticipo']]) v[COL['Pago anticipo']] = 'Pendiente';
+  // Una orden «Pagada» a la que se le sube el costo vuelve a tener saldo: deja de estar pagada.
+  if (v[COL['Estatus']] === 'Pagada' && v[COL['Saldo pendiente (MXN)']] > 0) v[COL['Estatus']] = abonos > 0 ? 'Anticipo pagado' : 'Recibido';
   // Solo se reescriben las celdas que cambiaron o que dependen del cobro.
-  const touched = log.map(function (l) { return l[3]; }).concat(['IVA (MXN)', 'Total (MXN)', 'Saldo pendiente (MXN)', 'Pago anticipo']);
+  const touched = log.map(function (l) { return l[3]; }).concat(['IVA (MXN)', 'Total (MXN)', 'Saldo pendiente (MXN)', 'Pago anticipo', 'Estatus']);
   touched.forEach(function (h) { sheet.getRange(r, COL[h] + 1).setValue(v[COL[h]]); });
   changesSheet_(sheet).getRange(changesSheet_(sheet).getLastRow() + 1, 1, log.length, 6).setValues(log);
   SpreadsheetApp.flush();
-  return { ok: true, folio: data.folio, changed: log.length, total: t.total, saldo: v[COL['Saldo pendiente (MXN)']] };
+  return { ok: true, folio: data.folio, changed: log.length, total: t.total, saldo: v[COL['Saldo pendiente (MXN)']], estatus: v[COL['Estatus']] };
 }
 
 /* ---------- Fotos del vehículo ---------- */

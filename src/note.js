@@ -151,6 +151,7 @@ function draw(ctx, d, imgs, paint) {
   y += 56;
   const row = (k, v, yy) => { text(k, PAD, yy, `400 28px ${SANS}`, '#4A4F57'); text(v, W - PAD, yy, `500 28px ${MONO}`, INK, 'right'); };
   row('Anticipo', fmtMXN(d.anticipo), y); y += 46;
+  if (num(d.costoFinal) > 0) { row('Costo final del servicio', fmtMXN(d.costoFinal), y); y += 46; }
   if (num(d.iva) > 0) { row('IVA 16 % (con factura)', fmtMXN(d.iva), y); y += 46; }
   y -= 16;
   const boxH = 104;
@@ -158,6 +159,11 @@ function draw(ctx, d, imgs, paint) {
   text('Total a pagar', PAD + 20, y + 64, `600 30px ${SANS}`);
   text(fmtMXN(d.total ?? (num(d.anticipo) + num(d.iva))), W - PAD - 20, y + 66, `600 46px ${MONO}`, INK, 'right');
   y += boxH + 44;
+  const totalNota = num(d.total ?? (num(d.anticipo) + num(d.iva)));
+  if (d.saldo != null && num(d.saldo) !== totalNota) {
+    row('Pagado', fmtMXN(Math.max(totalNota - num(d.saldo), 0)), y); y += 46;
+    row('Saldo pendiente', fmtMXN(d.saldo), y); y += 56;
+  }
   text(`Costo presupuesto (aproximado): ${fmtMXN(d.presupuesto)}`, PAD, y, `500 26px ${SANS}`, '#4A4F57');
   y += 36;
   ctx.font = `400 22px ${SANS}`;

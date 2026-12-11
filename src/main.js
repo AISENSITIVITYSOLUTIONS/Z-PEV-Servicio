@@ -203,6 +203,13 @@ function updatePreview() {
 // ================= Borrador automático =================
 const DRAFT_FIELDS = ['nombre', 'telefono', 'marca', 'serie', 'servicio', 'caracteristicas', 'llaves', 'cargador', 'otros', 'presupuesto', 'anticipo'];
 
+/** Cobro de una orden ya registrada: el costo final (si existe) sustituye al anticipo como base del total. */
+function cobroOrden(anticipo, factura, costoFinal) {
+  const base = costoFinal > 0 ? costoFinal : Math.max(anticipo, 0);
+  const iva = factura ? Math.round(base * 16) / 100 : 0;
+  return { iva, total: Math.round((base + iva) * 100) / 100 };
+}
+
 function cobro(anticipo, factura) {
   const a = Math.round(Math.max(anticipo, 0) * 100) / 100;
   const iva = factura ? Math.round(a * 16) / 100 : 0;
@@ -351,6 +358,13 @@ function renderHistory() {
       tds[2].classList.add('has-thumb');
     }
     tds[3].textContent = fmtMXN(o.total);
+    {
+      // Desglose bajo el total: anticipo, presupuesto y si el costo final ya se capturó.
+      const parts = [num(o.costoFinal) > 0 ? 'Costo final' : 'Sin costo final'];
+      if (num(o.anticipo) > 0) parts.push(`Antic. ${fmtMXN(o.anticipo)}`);
+      if (num(o.presupuesto) > 0) parts.push(`Presup. ${fmtMXN(o.presupuesto)}`);
+      tds[3].append(Object.assign(document.createElement('div'), { className: 'td-sub', textContent: parts.join(' · ') }));
+    }
     tds[4].textContent = fmtMXN(o.saldo);
     tds[5].firstElementChild.textContent = STATUS[key];
     const actions = tds[6].firstElementChild;
@@ -1030,7 +1044,7 @@ function noteDataFromOrder(o) {
     folio: o.folio, fecha: o.fecha, hora: o.hora, nombre: o.nombre, telefono: o.telefono,
     marca: o.marca, serie: o.serie, encendido: o.encendido, servicio: o.servicio,
     caracteristicas: o.caracteristicas, llaves: o.llaves, cargador: o.cargador, otros: o.otros,
-    presupuesto: o.presupuesto, anticipo: o.anticipo, iva: o.iva, factura: o.factura, total: o.total, saldo: o.saldo ?? o.total,
+    presupuesto: o.presupuesto, anticipo: o.anticipo, costoFinal: o.costoFinal || 0, iva: o.iva, factura: o.factura, total: o.total, saldo: o.saldo ?? o.total,
     fotos: (o.fotos?.length || 0) + (o.fotoPrincipal ? 1 : 0),
     fotoUrl: o.fotoPrincipal || '', firmaUrl: o.firmaPng || ''
   };
@@ -1089,7 +1103,8 @@ const EDIT_FIELDS = [
   ['serie', 'N° de serie', 'text'], ['encendido', 'Encendido', 'yesno'], ['servicio', 'Servicio solicitado', 'area'],
   ['caracteristicas', 'Estado al recibir', 'area'], ['llaves', 'Llaves o NFC', 'text'], ['cargador', 'Cargador', 'text'],
   ['otros', 'Otros accesorios', 'text'], ['presupuesto', 'Costo presupuesto (informativo)', 'money'],
-  ['anticipo', 'Anticipo', 'money'], ['factura', '¿Requiere factura? (+16 % IVA)', 'yesno']
+  ['anticipo', 'Anticipo', 'money'], ['costoFinal', 'Costo final del servicio', 'money'],
+  ['factura', '¿Requiere factura? (+16 % IVA)', 'yesno']
 ];
 
 function openEdit() {
@@ -1121,17 +1136,22 @@ function openEdit() {
     wrap.append(input);
     form.append(wrap);
   });
+  form.costoFinal.closest('label').append(Object.assign(document.createElement('small'), {
+    className: 'ef-note',
+    textContent: 'Captúralo cuando el técnico revise la unidad y el cliente lo autorice. Si se deja en 0, el total a pagar es el anticipo.'
+  }));
   const total = Object.assign(document.createElement('p'), { className: 'ef-total mono' });
   const calc = () => {
-    const a = Math.max(num(form.anticipo.value), 0);
-    const iva = form.factura.value === 'Sí' ? Math.round(a * 16) / 100 : 0;
-    total.textContent = `Total a pagar: ${fmtMXN(a + iva)}${iva ? ` (incluye IVA ${fmtMXN(iva)})` : ''}`;
+    const t = cobroOrden(num(form.anticipo.value), form.factura.value === 'Sí', num(form.costoFinal.value));
+    const pagado = Math.max(num(d.total) - num(d.saldo ?? d.total), 0);
+    total.textContent = `Total a pagar: ${fmtMXN(t.total)}${t.iva ? ` (incluye IVA ${fmtMXN(t.iva)})` : ''}`
+      + (pagado > 0 ? ` · pagado ${fmtMXN(pagado)} · saldo ${fmtMXN(Math.max(t.total - pagado, 0))}` : '');
   };
   form.addEventListener('input', calc);
   calc();
   form.append(total, Object.assign(document.createElement('p'), {
     className: 'ef-hint',
-    textContent: 'Folio, fecha, hora, firma y fotos no cambian. Cada corrección queda registrada en la hoja «Cambios».'
+    textContent: 'Folio, fecha, hora, firma y fotos no cambian. Al guardar se recalculan el total y el saldo, y cada corrección queda registrada en la hoja «Cambios».'
   }));
   const bar = document.createElement('div');
   bar.className = 'ef-bar';
@@ -1152,6 +1172,8 @@ function openEdit() {
     });
     if (!Object.keys(changes).length) { cancel.click(); return; }
     if ('telefono' in changes && changes.telefono.length !== 10) { toast('El teléfono debe tener 10 dígitos.', 'error'); return; }
+    const cf = num(form.costoFinal.value);
+    if (cf > 0 && cf < num(form.anticipo.value)) { toast('El costo final no puede ser menor que el anticipo.', 'error'); return; }
     session = getSession();
     if (!navigator.onLine || !session) { toast(!navigator.onLine ? 'Sin conexión: no se puede guardar.' : 'Inicia sesión para guardar.', 'error'); return; }
     save.disabled = true;
