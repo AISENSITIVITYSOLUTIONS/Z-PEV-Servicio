@@ -119,9 +119,12 @@ function values() {
     otros: clean($('#otros').value),
     presupuesto: num($('#presupuesto').value),
     anticipo: num($('#anticipo').value),
-    // El costo presupuesto es solo informativo. Total a pagar = anticipo + IVA 16 % si requiere factura.
+    costoFinal: num($('#costoFinal').value),
+    // El costo presupuesto es solo informativo. Total a pagar = costo final (si ya se conoce) o el anticipo,
+    // + IVA 16 % si requiere factura. anticipoCobro es lo que se cobra hoy con los links de pago.
     factura: (form.querySelector('input[name="factura"]:checked') || {}).value === 'Sí' ? 'Sí' : 'No',
-    ...cobro(num($('#anticipo').value), (form.querySelector('input[name="factura"]:checked') || {}).value === 'Sí'),
+    ...cobroOrden(num($('#anticipo').value), (form.querySelector('input[name="factura"]:checked') || {}).value === 'Sí', num($('#costoFinal').value)),
+    anticipoCobro: cobro(num($('#anticipo').value), (form.querySelector('input[name="factura"]:checked') || {}).value === 'Sí').total,
     plan: (form.querySelector('input[name="plan"]:checked') || {}).value || 'Anticipo y liquidación',
     aceptaTerminos: acepta.checked,
     firma: signature.hasInk()
@@ -159,10 +162,13 @@ function updatePreview() {
   $('#pvServicio').textContent = v.servicio || 'Describe el servicio solicitado.';
   $('#pvPresup').textContent = fmtMXN(v.presupuesto);
   $('#pvAnticipo').textContent = fmtMXN(v.anticipo);
+  $('#pvCfRow').hidden = !(v.costoFinal > 0);
+  $('#pvCf').textContent = fmtMXN(v.costoFinal);
   $('#pvSaldo').textContent = fmtMXN(saldo);
   $('#pvIvaRow').hidden = v.factura !== 'Sí';
   $('#pvIva').textContent = fmtMXN(v.iva);
-  $('#totalHint').textContent = v.factura === 'Sí' ? 'anticipo + IVA 16 %' : 'anticipo';
+  const base = v.costoFinal > 0 ? 'costo final' : 'anticipo';
+  $('#totalHint').textContent = v.factura === 'Sí' ? `${base} + IVA 16 %` : base;
   $('#planHint').textContent = v.plan === 'Varios pagos'
     ? 'El cliente puede abonar varias veces; cada pago se registra en el historial.'
     : 'El saldo se liquida en un solo pago al entregar.';
@@ -187,7 +193,7 @@ function updatePreview() {
   $('#halfBtn').classList.toggle('is-hidden', !(bat && v.presupuesto > 0));
 
   $$('.checklist li').forEach((li) => li.classList.toggle('is-done', Boolean(checks[li.dataset.check])));
-  const overpaid = false;
+  const overpaid = v.costoFinal > 0 && v.anticipo > v.costoFinal;
   const locked = submitting || Boolean(savedCaptureId);
   submitBtn.disabled = !ok || overpaid || locked;
   submitLabel.textContent = submitting ? 'Guardando orden…' : savedCaptureId ? 'Orden registrada' : overpaid ? 'El anticipo supera el costo' : ok ? 'Enviar orden y guardar' : 'Completa la orden para enviar';
@@ -201,7 +207,7 @@ function updatePreview() {
 }
 
 // ================= Borrador automático =================
-const DRAFT_FIELDS = ['nombre', 'telefono', 'marca', 'serie', 'servicio', 'caracteristicas', 'llaves', 'cargador', 'otros', 'presupuesto', 'anticipo'];
+const DRAFT_FIELDS = ['nombre', 'telefono', 'marca', 'serie', 'servicio', 'caracteristicas', 'llaves', 'cargador', 'otros', 'presupuesto', 'anticipo', 'costoFinal'];
 
 /** Cobro de una orden ya registrada: el costo final (si existe) sustituye al anticipo como base del total. */
 function cobroOrden(anticipo, factura, costoFinal) {
@@ -209,6 +215,9 @@ function cobroOrden(anticipo, factura, costoFinal) {
   const iva = factura ? Math.round(base * 16) / 100 : 0;
   return { iva, total: Math.round((base + iva) * 100) / 100 };
 }
+
+/** Lo que se cobra al registrar la orden (links de pago): el anticipo (+IVA) si ya hay costo final; si no, el total. */
+const chargeOf = (o) => (num(o.costoFinal) > 0 ? num(o.anticipoCobro) : num(o.total));
 
 function cobro(anticipo, factura) {
   const a = Math.round(Math.max(anticipo, 0) * 100) / 100;
@@ -977,6 +986,8 @@ form.addEventListener('submit', async (e) => {
     caracteristicas: v.caracteristicas,
     presupuesto: v.presupuesto,
     anticipo: v.anticipo,
+    costoFinal: v.costoFinal,
+    anticipoCobro: v.anticipoCobro,
     total: v.total,
     saldo: v.total,
     factura: v.factura,
@@ -1348,9 +1359,10 @@ function showSuccess(o, { offline = false } = {}) {
   }
 
   // Cobro del anticipo: Mercado Pago (VITE_PAYMENTS_ENABLED) y pago a plazos con Aplazo (VITE_APLAZO_ENABLED).
-  const canCharge = !offline && o.total > 0;
+  const charge = chargeOf(o);
+  const canCharge = !offline && charge > 0;
   const showMp = PAYMENTS_ENABLED && canCharge;
-  const showAplazo = APLAZO_ENABLED && canCharge && o.total >= 100;
+  const showAplazo = APLAZO_ENABLED && canCharge && charge >= 100;
   $('#payBlock').hidden = !(showMp || showAplazo);
   $('#payMp').hidden = !showMp;
   $('#payAplazo').hidden = !showAplazo;
@@ -1358,7 +1370,7 @@ function showSuccess(o, { offline = false } = {}) {
   $('#payBtn').hidden = false;
   $('#bnplLink').hidden = true;
   $('#bnplBtn').hidden = false;
-  $('#payAmount').textContent = fmtMXN(o.total);
+  $('#payAmount').textContent = fmtMXN(charge);
 
   overlay.hidden = false;
   requestAnimationFrame(() => overlay.classList.add('is-in'));
@@ -1426,13 +1438,13 @@ $('#payBtn').addEventListener('click', async () => {
   try {
     const { init_point: url } = await createPaymentLink(session.token, {
       folio: lastOrder.folio,
-      amount: lastOrder.total,
+      amount: chargeOf(lastOrder),
       nombre: lastOrder.nombre,
       telefono: lastOrder.telefono,
       concepto: `Anticipo orden ${lastOrder.folio} · ${lastOrder.marca}`
     });
     $('#payUrl').value = url;
-    $('#payWa').href = waLink(lastOrder.telefono, `Hola ${lastOrder.nombre}, este es el link para pagar el anticipo de ${fmtMXN(lastOrder.total)} de tu orden ${lastOrder.folio}: ${url}`);
+    $('#payWa').href = waLink(lastOrder.telefono, `Hola ${lastOrder.nombre}, este es el link para pagar el anticipo de ${fmtMXN(chargeOf(lastOrder))} de tu orden ${lastOrder.folio}: ${url}`);
     $('#payLink').hidden = false;
     btn.hidden = true;
   } catch (err) {
@@ -1463,13 +1475,13 @@ $('#bnplBtn').addEventListener('click', async () => {
   try {
     const { url, reused } = await createAplazoLink(session.token, {
       folio: lastOrder.folio,
-      amount: lastOrder.total,
+      amount: chargeOf(lastOrder),
       nombre: lastOrder.nombre,
       telefono: lastOrder.telefono,
       concepto: `Anticipo orden ${lastOrder.folio} · ${lastOrder.marca}`
     });
     $('#bnplUrl').value = url;
-    $('#bnplWa').href = waLink(lastOrder.telefono, `Hola ${lastOrder.nombre}, ¿no tienes tarjeta de crédito? Puedes pagar el anticipo de ${fmtMXN(lastOrder.total)} de tu orden ${lastOrder.folio} a plazos con Aplazo aquí: ${url}`);
+    $('#bnplWa').href = waLink(lastOrder.telefono, `Hola ${lastOrder.nombre}, ¿no tienes tarjeta de crédito? Puedes pagar el anticipo de ${fmtMXN(chargeOf(lastOrder))} de tu orden ${lastOrder.folio} a plazos con Aplazo aquí: ${url}`);
     $('#bnplLink').hidden = false;
     btn.hidden = true;
     if (reused) toast('Este folio ya tenía un link de Aplazo vigente; se reutilizó.', 'ok');
