@@ -439,7 +439,89 @@ function renderHistory() {
   $('#stDue').textContent = fmtMXN(open.reduce((a, o) => a + num(o.saldo), 0));
 }
 
+// ----- Editar el cobro y los datos sin salir de la ficha -----
+const CHARGE_LABEL = 'Guardar costo y continuar';
+
+/** Aplica al historial en pantalla lo que ya se guardó en la hoja. */
+function applyOrderChanges(o, changes, res) {
+  const { nombre, ...rest } = changes;
+  Object.assign(o, rest, nombre === undefined ? {} : { cliente: nombre });
+  if (!res.changed) return;
+  const { iva } = cobroOrden(num(o.anticipo), o.factura === 'Sí', num(o.costoFinal));
+  Object.assign(o, { iva, total: res.total, saldo: res.saldo, estatus: res.estatus });
+}
+
+/**
+ * Costo final y factura editables dentro de una ventana de la orden (pago o entrega).
+ * Con cambios sin guardar, el botón principal de la ventana guarda primero el costo.
+ */
+function chargeEditor(prefix, { paint, getOrder, close, reopen }) {
+  const costo = $(`#${prefix}Costo`);
+  const factura = $(`#${prefix}Factura`);
+  const changes = () => {
+    const o = getOrder();
+    const out = {};
+    if (!o || isClosed(o)) return out;
+    const cf = Math.round(Math.max(num(costo.value), 0) * 100) / 100;
+    if (cf !== num(o.costoFinal)) out.costoFinal = cf;
+    if (factura.checked !== (o.factura === 'Sí')) out.factura = factura.checked ? 'Sí' : 'No';
+    return out;
+  };
+  const dirty = () => Object.keys(changes()).length > 0;
+  const refresh = () => {
+    const o = getOrder();
+    if (!o) return;
+    const { total } = dirty() ? cobroOrden(num(o.anticipo), factura.checked, num(costo.value)) : { total: num(o.total) };
+    const paid = Math.max(num(o.total) - num(o.saldo), 0);
+    paint({ total, paid, due: Math.max(Math.round((total - paid) * 100) / 100, 0), dirty: dirty() });
+  };
+  costo.addEventListener('input', refresh);
+  factura.addEventListener('change', refresh);
+  $(`#${prefix}More`).addEventListener('click', () => {
+    if (dirty()) return toast('Primero guarda el costo que cambiaste.', 'error');
+    const o = getOrder();
+    close();
+    editOrderFrom(o, () => reopen(o));
+  });
+  return {
+    dirty,
+    refresh,
+    load(o) {
+      $(`#${prefix}Edit`).hidden = isClosed(o);
+      costo.value = num(o.costoFinal) > 0 ? num(o.costoFinal).toFixed(2) : '';
+      factura.checked = o.factura === 'Sí';
+      refresh();
+    },
+    /** Guarda en la hoja; devuelve la orden actualizada o null si no se guardó. */
+    async save() {
+      const o = getOrder();
+      const ch = changes();
+      const cf = num(costo.value);
+      if (cf > 0 && cf < num(o.anticipo)) {
+        toast(`El costo final no puede ser menor que el anticipo (${fmtMXN(o.anticipo)}).`, 'error');
+        return null;
+      }
+      if (!navigator.onLine) { toast('Sin conexión: no se puede guardar.', 'error'); return null; }
+      costo.disabled = true;
+      factura.disabled = true;
+      try {
+        applyOrderChanges(o, ch, await updateOrder(session.token, o.folio, ch));
+        renderHistory();
+        toast(`Costo de ${o.folio} actualizado. Total: ${fmtMXN(o.total)}.`, 'ok');
+        return o;
+      } catch (err) {
+        toast(`No se pudo guardar: ${err.message}`, 'error');
+        return null;
+      } finally {
+        costo.disabled = false;
+        factura.disabled = false;
+      }
+    }
+  };
+}
+
 // ----- Pagos posteriores y liberación -----
+let payThenDeliver = false; // el pago se abrió desde «Concluir y entregar»: al liquidar se regresa ahí
 let payOrder = null;
 const payDlg = $('#payDlg');
 
@@ -457,13 +539,30 @@ function syncPayAmount() {
   monto.max = due.toFixed(2);
 }
 
-function openPayDialog(o) {
+const payCharge = chargeEditor('pd', {
+  getOrder: () => payOrder,
+  close: closePayDialog,
+  reopen: (o) => openOrderDialog(o, payThenDeliver),
+  paint({ total, paid, due, dirty }) {
+    $('#pdTotal').textContent = fmtMXN(total);
+    $('#pdPaid').textContent = fmtMXN(paid);
+    $('#pdDue').textContent = fmtMXN(due);
+    $('.cta-label', $('#pdSubmit')).textContent = dirty ? CHARGE_LABEL : 'Registrar pago';
+    payDlg.classList.toggle('is-charge-dirty', dirty);
+  }
+});
+
+/** Abre la ventana que toca según el saldo: pago si falta cobrar, entrega si ya está en cero. */
+function openOrderDialog(o, thenDeliver = false) {
+  if (!isClosed(o) && num(o.saldo) > 0) openPayDialog(o, thenDeliver);
+  else openDoneDialog(o);
+}
+
+function openPayDialog(o, thenDeliver = false) {
   payOrder = o;
-  const paid = Math.max(num(o.total) - num(o.saldo), 0);
+  payThenDeliver = thenDeliver;
   $('#pdFolio').textContent = `${o.folio} · ${o.cliente}`;
-  $('#pdTotal').textContent = fmtMXN(o.total);
-  $('#pdPaid').textContent = fmtMXN(paid);
-  $('#pdDue').textContent = fmtMXN(o.saldo);
+  payCharge.load(o);
   const plan = o.plan === 'Varios pagos' ? 'Varios pagos' : 'Anticipo y liquidación';
   payDlg.querySelectorAll('input[name="pdPlan"]').forEach((r) => { r.checked = r.value === plan; });
   $('#pdMonto').value = '';
@@ -490,6 +589,18 @@ $('#payForm').addEventListener('submit', async (e) => {
   if (!payOrder) return;
   session = getSession();
   if (!session) return promptLogin('Tu sesión venció. Vuelve a iniciar sesión.');
+  if (payCharge.dirty()) {
+    // Cambió el costo: primero se guarda y se muestra el nuevo saldo; el pago se confirma aparte.
+    const deliver = payThenDeliver;
+    const submit = $('#pdSubmit');
+    submit.disabled = true;
+    const o = await payCharge.save();
+    submit.disabled = false;
+    if (!o || payOrder !== o) return;
+    closePayDialog();
+    openOrderDialog(o, deliver);
+    return;
+  }
   const monto = Math.round(num($('#pdMonto').value) * 100) / 100;
   const due = num(payOrder.saldo);
   if (!(monto > 0) || monto > due) return toast(`El monto debe ser mayor a cero y no superar ${fmtMXN(due)}.`, 'error');
@@ -506,9 +617,12 @@ $('#payForm').addEventListener('submit', async (e) => {
     });
     Object.assign(payOrder, { saldo: res.saldo, abonos: res.abonos, estatus: res.estatus });
     renderHistory();
-    const folio = payOrder.folio;
+    const paidOrder = payOrder;
+    const folio = paidOrder.folio;
+    const deliver = payThenDeliver && !(res.saldo > 0);
     closePayDialog();
-    toast(res.saldo > 0
+    if (deliver) openDoneDialog(paidOrder);
+    toast(deliver ? `${folio} quedó pagada. Ya puedes confirmar la entrega.` : res.saldo > 0
       ? `Pago registrado en ${folio}. Por pagar: ${fmtMXN(res.saldo)}.`
       : `${folio} quedó pagada. Usa el botón ✓ para concluir y entregar.`, 'ok');
   } catch (err) {
@@ -537,6 +651,7 @@ function showDelivered(o, url) {
   $('#doneTitle').textContent = 'Servicio concluido y entregado';
   $('#dnText').textContent = 'Envía al cliente el comprobante digital con el mismo folio de la orden.';
   $('#dnConfirm').hidden = true;
+  $('#dnEdit').hidden = true;
   const link = o.receiptUrl || url;
   $('#dnPdf').href = link;
   $('#dnPdf').hidden = !link;
@@ -546,16 +661,30 @@ function showDelivered(o, url) {
   $('#dnClose').textContent = 'Cerrar';
 }
 
+const doneCharge = chargeEditor('dn', {
+  getOrder: () => doneOrder,
+  close: closeDoneDialog,
+  reopen: (o) => openOrderDialog(o, true),
+  paint({ total, paid, due, dirty }) {
+    $('#dnTotal').textContent = fmtMXN(total);
+    $('#dnPaid').textContent = fmtMXN(paid);
+    $('#dnDue').textContent = fmtMXN(due);
+    $('.cta-label', $('#dnConfirm')).textContent = dirty ? CHARGE_LABEL : isClosed(doneOrder) ? 'Obtener comprobante' : 'Confirmar entrega';
+    $('#dnText').textContent = dirty
+      ? 'Al guardar se actualiza el total. Si queda saldo, sigue el registro del pago y después la entrega.'
+      : !isClosed(doneOrder) && !(total > 0)
+        ? 'Esta orden no tiene costo capturado. Escríbelo arriba antes de entregar; si no se cobra, confirma la entrega.'
+        : 'El servicio quedará como concluido y entregado, y se generará el comprobante digital con este folio.';
+  }
+});
+
 function openDoneDialog(o) {
   doneOrder = o;
   $('#dnFolio').textContent = `${o.folio} · ${o.cliente}`;
-  $('#dnTotal').textContent = fmtMXN(o.total);
-  $('#dnPaid').textContent = fmtMXN(o.total);
   $('#doneTitle').textContent = 'Concluir y entregar';
-  $('#dnText').textContent = 'El servicio quedará como concluido y entregado, y se generará el comprobante digital con este folio.';
+  doneCharge.load(o);
   $('#dnConfirm').hidden = false;
   $('#dnConfirm').disabled = false;
-  $('.cta-label', $('#dnConfirm')).textContent = isClosed(o) ? 'Obtener comprobante' : 'Confirmar entrega';
   $('#dnWa').hidden = true;
   $('#dnPdf').hidden = true;
   $('#dnClose').textContent = 'Cancelar';
@@ -578,6 +707,14 @@ $('#dnConfirm').addEventListener('click', async () => {
   if (!session) return promptLogin('Tu sesión venció. Vuelve a iniciar sesión.');
   const btn = $('#dnConfirm');
   btn.disabled = true;
+  if (doneCharge.dirty()) {
+    const o = await doneCharge.save();
+    btn.disabled = false;
+    if (!o || doneOrder !== o) return;
+    closeDoneDialog();
+    openOrderDialog(o, true);
+    return;
+  }
   $('.cta-label', btn).textContent = 'Generando comprobante…';
   try {
     const res = await completeOrder(session.token, doneOrder.folio);
@@ -1118,7 +1255,16 @@ const EDIT_FIELDS = [
   ['factura', '¿Requiere factura? (+16 % IVA)', 'yesno']
 ];
 
-function openEdit() {
+/** Abre el formulario completo de la orden desde otra ventana y regresa a ella al guardar o cancelar. */
+async function editOrderFrom(o, back) {
+  await openNoteForFolio(o.folio);
+  // La persona pudo cerrar la nota, u ocurrió un error, mientras cargaba.
+  if (noteView.hidden || noteCurrent?.data.folio !== o.folio) return;
+  if ($('#noteEdit').hidden) return;
+  openEdit({ order: o, back });
+}
+
+function openEdit(from = null) {
   if (!noteCurrent) return;
   const d = noteCurrent.data;
   const form = document.createElement('form');
@@ -1170,7 +1316,7 @@ function openEdit() {
   const save = Object.assign(document.createElement('button'), { type: 'submit', className: 'note-share', textContent: 'Guardar cambios' });
   bar.append(cancel, save);
   form.append(bar);
-  cancel.addEventListener('click', () => { noteView.classList.remove('is-editing'); $('#noteBody').replaceChildren(Object.assign(document.createElement('img'), { src: noteCurrent.canvas.toDataURL('image/png'), alt: `Nota ${d.folio}` })); setNoteButtons(true); });
+  cancel.addEventListener('click', () => { if (from) { closeNote(); from.back(); return; } noteView.classList.remove('is-editing'); $('#noteBody').replaceChildren(Object.assign(document.createElement('img'), { src: noteCurrent.canvas.toDataURL('image/png'), alt: `Nota ${d.folio}` })); setNoteButtons(true); });
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const changes = {};
@@ -1192,6 +1338,14 @@ function openEdit() {
     try {
       const res = await updateOrder(session.token, d.folio, changes);
       toast(res.changed ? `Orden ${d.folio} actualizada (${res.changed} ${res.changed === 1 ? 'cambio' : 'cambios'}).` : 'Sin cambios.', 'ok');
+      if (from) {
+        applyOrderChanges(from.order, changes, res);
+        renderHistory();
+        if (noteView.hidden) return;
+        closeNote();
+        from.back();
+        return;
+      }
       noteView.classList.remove('is-editing');
       await openNoteForFolio(d.folio);
       loadHistory();
@@ -1206,7 +1360,7 @@ function openEdit() {
   setNoteButtons(false);
   form.nombre.focus();
 }
-$('#noteEdit').addEventListener('click', openEdit);
+$('#noteEdit').addEventListener('click', () => openEdit());
 
 function closeNote() { noteView.classList.remove('is-in', 'is-editing'); noteView.hidden = true; }
 $('#noteClose').addEventListener('click', closeNote);

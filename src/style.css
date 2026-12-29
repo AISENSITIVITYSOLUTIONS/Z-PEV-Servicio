@@ -930,3 +930,12 @@ button.icon-btn { cursor: pointer; font: inherit; }
   .edit-form { grid-template-columns: minmax(0, 1fr); }
 }
 .note-overlay.is-editing .note-foot { display: none; }
+
+/* Costo editable dentro de «Registrar pago» y «Concluir y entregar» */
+.charge-edit { display: flex; flex-direction: column; gap: 10px; }
+.charge-iva { display: flex; align-items: center; gap: 10px; min-height: 32px; font-size: 13px; cursor: pointer; }
+.charge-iva input { width: 18px; height: 18px; margin: 0; accent-color: var(--ink); }
+.charge-edit .link-btn { align-self: flex-start; min-height: 32px; }
+#payDlg.is-charge-dirty .segmented,
+#payDlg.is-charge-dirty .charge-edit ~ .field { display: none; }
+.pay-card { max-height: calc(100dvh - 48px); overflow-y: auto; }
